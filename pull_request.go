@@ -6,7 +6,7 @@ import (
 	"log"
 	"strings"
 
-	"github.com/google/go-github/v62/github"
+	"github.com/google/go-github/v94/github"
 )
 
 // maxSearchPages - upper bound on the number of search result pages fetched per query
@@ -21,14 +21,17 @@ const maxReviewPages = 10
 // whether a new head dismisses it depends on the branch protection setting
 // "dismiss stale pull request approvals when new commits are pushed"
 func ApprovePullRequest(ctx context.Context, client *github.Client, owner, repo string, prNumber int, commitID string) error {
-	review := &github.PullRequestReviewRequest{
-		Event: github.String("APPROVE"),
+	review := github.PullRequestReviewRequest{
+		Event: new("APPROVE"),
 	}
 	if commitID != "" {
-		review.CommitID = github.String(commitID)
+		review.CommitID = new(commitID)
 	}
 	_, _, err := client.PullRequests.CreateReview(ctx, owner, repo, prNumber, review)
-	return err
+	if err != nil {
+		return fmt.Errorf("create review: %w", err)
+	}
+	return nil
 }
 
 // getOwnerAndRepoFromURL - take owner and repo from the last two segments of a
@@ -55,7 +58,7 @@ func searchPullRequestIssues(ctx context.Context, client *github.Client, query s
 	for range maxSearchPages {
 		result, resp, err := client.Search.Issues(ctx, query, opts)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("search issues: %w", err)
 		}
 		issues = append(issues, result.Issues...)
 		nextPage = resp.NextPage
@@ -79,7 +82,7 @@ func listPullRequestReviews(ctx context.Context, client *github.Client, owner, r
 	for range maxReviewPages {
 		pageReviews, resp, err := client.PullRequests.ListReviews(ctx, owner, repo, prNumber, opts)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("list reviews: %w", err)
 		}
 		reviews = append(reviews, pageReviews...)
 		if resp.NextPage == 0 {
@@ -113,10 +116,73 @@ func hasCurrentHeadApprovalBy(reviews []*github.PullRequestReview, login, headSH
 	return strings.ToUpper(last.GetState()) == "APPROVED" && last.GetCommitID() == headSHA
 }
 
+// autoApprovePullRequest - approve one search result when it meets a configured criterion
+func autoApprovePullRequest(ctx context.Context, client *github.Client, pr *github.Issue) {
+	verbose := GetBoolArgFromContext(ctx, keyVerbose)
+	dry := GetBoolArgFromContext(ctx, keyDry)
+	shouldAutoApproveIfReviewedBy := GetStringArgFromContext(ctx, keyShouldAutoApproveIfReviewedBy)
+	shouldAutoApproveIfCreatedBy := GetStringArgFromContext(ctx, keyShouldAutoApproveIfCreatedBy)
+
+	if pr == nil || pr.GetDraft() || !pr.IsPullRequest() {
+		return
+	}
+	owner, repo := getOwnerAndRepoFromURL(pr.GetRepositoryURL())
+	if owner == "" || repo == "" {
+		if verbose {
+			log.Printf("skipping %s: cannot read owner and repo from %q", pr.GetHTMLURL(), pr.GetRepositoryURL())
+		}
+		return
+	}
+
+	pull, _, err := client.PullRequests.Get(ctx, owner, repo, pr.GetNumber())
+	if err != nil {
+		log.Printf("get pull request %s/%s#%d: %v", owner, repo, pr.GetNumber(), err)
+		return
+	}
+	headSHA := pull.GetHead().GetSHA()
+	if headSHA == "" {
+		if verbose {
+			log.Printf("skipping %s: head SHA is unknown", pr.GetHTMLURL())
+		}
+		return
+	}
+
+	approve := false
+	switch {
+	case shouldAutoApproveIfCreatedBy != "" && pr.GetUser().GetLogin() == shouldAutoApproveIfCreatedBy:
+		approve = true
+	case shouldAutoApproveIfReviewedBy != "":
+		reviews, err := listPullRequestReviews(ctx, client, owner, repo, pr.GetNumber())
+		if err != nil {
+			log.Printf("list reviews of %s/%s#%d: %v", owner, repo, pr.GetNumber(), err)
+			return
+		}
+		approve = hasCurrentHeadApprovalBy(reviews, shouldAutoApproveIfReviewedBy, headSHA)
+		if !approve && verbose {
+			log.Printf("skipping %s: no approval of %s for head %s", pr.GetHTMLURL(), shouldAutoApproveIfReviewedBy, headSHA)
+		}
+	}
+	if !approve {
+		return
+	}
+
+	if dry {
+		log.Printf("[dry] would approve %s at %s", pr.GetHTMLURL(), headSHA)
+		return
+	}
+	if err := ApprovePullRequest(ctx, client, owner, repo, pr.GetNumber(), headSHA); err != nil {
+		log.Printf("approve %s/%s#%d: %v", owner, repo, pr.GetNumber(), err)
+		return
+	}
+	if verbose {
+		PrintPullRequestApproveStatus(pr)
+	}
+	SendTelegramMessage(ctx, fmt.Sprintf("Approved PR: %s\n%s", pr.GetHTMLURL(), pr.GetTitle()))
+}
+
 // AutoApprovePullRequests - auto approve pull requests
 func AutoApprovePullRequests(ctx context.Context, client *github.Client) {
 	verbose := GetBoolArgFromContext(ctx, keyVerbose)
-	dry := GetBoolArgFromContext(ctx, keyDry)
 	query := GetStringArgFromContext(ctx, keyQuery)
 	shouldAutoApproveIfReviewedBy := GetStringArgFromContext(ctx, keyShouldAutoApproveIfReviewedBy)
 	shouldAutoApproveIfCreatedBy := GetStringArgFromContext(ctx, keyShouldAutoApproveIfCreatedBy)
@@ -135,60 +201,6 @@ func AutoApprovePullRequests(ctx context.Context, client *github.Client) {
 	}
 
 	for _, pr := range issues {
-		if pr == nil || pr.GetDraft() || !pr.IsPullRequest() {
-			continue
-		}
-		owner, repo := getOwnerAndRepoFromURL(pr.GetRepositoryURL())
-		if owner == "" || repo == "" {
-			if verbose {
-				log.Printf("skipping %s: cannot read owner and repo from %q", pr.GetHTMLURL(), pr.GetRepositoryURL())
-			}
-			continue
-		}
-
-		pull, _, err := client.PullRequests.Get(ctx, owner, repo, pr.GetNumber())
-		if err != nil {
-			log.Printf("get pull request %s/%s#%d: %v", owner, repo, pr.GetNumber(), err)
-			continue
-		}
-		headSHA := pull.GetHead().GetSHA()
-		if headSHA == "" {
-			if verbose {
-				log.Printf("skipping %s: head SHA is unknown", pr.GetHTMLURL())
-			}
-			continue
-		}
-
-		approve := false
-		switch {
-		case shouldAutoApproveIfCreatedBy != "" && pr.GetUser().GetLogin() == shouldAutoApproveIfCreatedBy:
-			approve = true
-		case shouldAutoApproveIfReviewedBy != "":
-			reviews, err := listPullRequestReviews(ctx, client, owner, repo, pr.GetNumber())
-			if err != nil {
-				log.Printf("list reviews of %s/%s#%d: %v", owner, repo, pr.GetNumber(), err)
-				continue
-			}
-			approve = hasCurrentHeadApprovalBy(reviews, shouldAutoApproveIfReviewedBy, headSHA)
-			if !approve && verbose {
-				log.Printf("skipping %s: no approval of %s for head %s", pr.GetHTMLURL(), shouldAutoApproveIfReviewedBy, headSHA)
-			}
-		}
-		if !approve {
-			continue
-		}
-
-		if dry {
-			log.Printf("[dry] would approve %s at %s", pr.GetHTMLURL(), headSHA)
-			continue
-		}
-		if err := ApprovePullRequest(ctx, client, owner, repo, pr.GetNumber(), headSHA); err != nil {
-			log.Printf("approve %s/%s#%d: %v", owner, repo, pr.GetNumber(), err)
-			continue
-		}
-		if verbose {
-			PrintPullRequestApproveStatus(pr)
-		}
-		SendTelegramMessage(ctx, fmt.Sprintf("Approved PR: %s\n%s", pr.GetHTMLURL(), pr.GetTitle()))
+		autoApprovePullRequest(ctx, client, pr)
 	}
 }

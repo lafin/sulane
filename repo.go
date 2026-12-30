@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/go-github/v62/github"
+	"github.com/google/go-github/v94/github"
 	"github.com/thoas/go-funk"
 )
 
@@ -77,6 +77,46 @@ func fetchPullRequestUntil(ctx context.Context, client *github.Client, owner, re
 			return pull, fmt.Errorf("waiting for the mergeable state: %w", ctx.Err())
 		case <-time.After(mergeableStateRetryDelay):
 		}
+	}
+}
+
+// approveAndMerge - approve pull at headSHA and merge it once GitHub reports it as mergeable
+func approveAndMerge(ctx context.Context, client *github.Client, owner, repo string, pull *github.PullRequest, headSHA string) {
+	if err := ApprovePullRequest(ctx, client, owner, repo, pull.GetNumber(), headSHA); err != nil {
+		log.Printf("Not merging %s: cannot approve: %v", pull.GetHTMLURL(), err)
+		return
+	}
+	// Re-read the state until GitHub reports the pull request as mergeable: a branch protected
+	// by a required review reports "blocked" until the approval above lands, and that
+	// recomputation is asynchronous, so the first fetch usually still reports "blocked".
+	// Failing required status checks keep a pull request "blocked" no matter who approved it,
+	// so the merge below is only reached once GitHub itself considers it mergeable.
+	if _, err := fetchPullRequestUntil(ctx, client, owner, repo, pull.GetNumber(), mergeableStateMergeable); err != nil {
+		// The approval is already written, so stop instead of approving a second pull request.
+		log.Printf("Not merging %s: %v after approving; leaving it for a later run", pull.GetHTMLURL(), err)
+		return
+	}
+	repository, _, err := client.Repositories.Get(ctx, owner, repo)
+	if err != nil {
+		log.Printf("Not merging %s: cannot fetch repository: %v", pull.GetHTMLURL(), err)
+		return
+	}
+	mergeMethod := "merge"
+	if repository.GetAllowRebaseMerge() {
+		mergeMethod = "rebase"
+	} else if repository.GetAllowSquashMerge() {
+		mergeMethod = "squash"
+	}
+	_, _, err = client.PullRequests.Merge(ctx, owner, repo, pull.GetNumber(), "", &github.PullRequestOptions{
+		MergeMethod: mergeMethod,
+		SHA:         headSHA,
+	})
+	if err != nil {
+		log.Printf("Cannot merge %s: %v", pull.GetHTMLURL(), err)
+		return
+	}
+	if GetBoolArgFromContext(ctx, keyVerbose) {
+		log.Printf("Merged %s (%s) at %s", pull.GetHTMLURL(), pull.GetTitle(), headSHA)
 	}
 }
 
@@ -152,42 +192,7 @@ func DoMergeOnePrPerDayIfNoActionToday(ctx context.Context, client *github.Clien
 			log.Printf("Dry run: would approve and merge %s (%s) at %s", pull.GetHTMLURL(), pull.GetTitle(), headSHA)
 			return
 		}
-		if err := ApprovePullRequest(ctx, client, owner, repo, pull.GetNumber(), headSHA); err != nil {
-			log.Printf("Not merging %s: cannot approve: %v", pull.GetHTMLURL(), err)
-			return
-		}
-		// Re-read the state until GitHub reports the pull request as mergeable: a branch protected
-		// by a required review reports "blocked" until the approval above lands, and that
-		// recomputation is asynchronous, so the first fetch usually still reports "blocked".
-		// Failing required status checks keep a pull request "blocked" no matter who approved it,
-		// so the merge below is only reached once GitHub itself considers it mergeable.
-		if _, err := fetchPullRequestUntil(ctx, client, owner, repo, pull.GetNumber(), mergeableStateMergeable); err != nil {
-			// The approval is already written, so stop instead of approving a second pull request.
-			log.Printf("Not merging %s: %v after approving; leaving it for a later run", pull.GetHTMLURL(), err)
-			return
-		}
-		repository, _, err := client.Repositories.Get(ctx, owner, repo)
-		if err != nil {
-			log.Printf("Not merging %s: cannot fetch repository: %v", pull.GetHTMLURL(), err)
-			return
-		}
-		mergeMethod := "merge"
-		if repository.GetAllowRebaseMerge() {
-			mergeMethod = "rebase"
-		} else if repository.GetAllowSquashMerge() {
-			mergeMethod = "squash"
-		}
-		_, _, err = client.PullRequests.Merge(ctx, owner, repo, pull.GetNumber(), "", &github.PullRequestOptions{
-			MergeMethod: mergeMethod,
-			SHA:         headSHA,
-		})
-		if err != nil {
-			log.Printf("Cannot merge %s: %v", pull.GetHTMLURL(), err)
-			return
-		}
-		if verbose {
-			log.Printf("Merged %s (%s) at %s", pull.GetHTMLURL(), pull.GetTitle(), headSHA)
-		}
+		approveAndMerge(ctx, client, owner, repo, pull, headSHA)
 		return
 	}
 }

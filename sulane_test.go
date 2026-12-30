@@ -9,16 +9,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/go-github/v62/github"
+	"github.com/google/go-github/v94/github"
 )
 
 // workflowRun builds a workflow run carrying only the fields the filtering reads.
 func workflowRun(name, branch, conclusion string, createdAt time.Time) *github.WorkflowRun {
 	return &github.WorkflowRun{
-		Name:       github.String(name),
-		HeadBranch: github.String(branch),
+		Name:       new(name),
+		HeadBranch: new(branch),
 		CreatedAt:  &github.Timestamp{Time: createdAt},
-		Conclusion: github.String(conclusion),
+		Conclusion: new(conclusion),
 	}
 }
 
@@ -35,9 +35,9 @@ func runKeys(runs []*github.WorkflowRun) []string {
 // review builds a pull request review carrying only the fields the approval check reads.
 func review(login, state, commitID string) *github.PullRequestReview {
 	return &github.PullRequestReview{
-		User:     &github.User{Login: github.String(login)},
-		State:    github.String(state),
-		CommitID: github.String(commitID),
+		User:     &github.User{Login: new(login)},
+		State:    new(state),
+		CommitID: new(commitID),
 	}
 }
 
@@ -155,15 +155,15 @@ func TestMergeConfig(t *testing.T) {
 			name: "explicitly disabled flags survive the enabled defaults",
 			user: &WorkflowsConfig{
 				Active:                             true,
-				ShouldReactivateSuspendedWorkflows: boolPtr(false),
-				SkipArchive:                        boolPtr(false),
+				ShouldReactivateSuspendedWorkflows: new(false),
+				SkipArchive:                        new(false),
 				Last:                               "7d",
 			},
 			want: &WorkflowsConfig{
-				ShouldRestartFailed:                boolPtr(false),
-				ShouldReactivateSuspendedWorkflows: boolPtr(false),
-				SkipArchive:                        boolPtr(false),
-				DoMergeOnePrPerDayIfNoActionToday:  boolPtr(false),
+				ShouldRestartFailed:                new(false),
+				ShouldReactivateSuspendedWorkflows: new(false),
+				SkipArchive:                        new(false),
+				DoMergeOnePrPerDayIfNoActionToday:  new(false),
 				Last:                               "7d",
 			},
 		},
@@ -171,10 +171,10 @@ func TestMergeConfig(t *testing.T) {
 			name: "omitted keys receive the defaults",
 			user: &WorkflowsConfig{Active: true},
 			want: &WorkflowsConfig{
-				ShouldRestartFailed:                boolPtr(false),
-				ShouldReactivateSuspendedWorkflows: boolPtr(true),
-				SkipArchive:                        boolPtr(true),
-				DoMergeOnePrPerDayIfNoActionToday:  boolPtr(false),
+				ShouldRestartFailed:                new(false),
+				ShouldReactivateSuspendedWorkflows: new(true),
+				SkipArchive:                        new(true),
+				DoMergeOnePrPerDayIfNoActionToday:  new(false),
 				Last:                               "30d",
 			},
 		},
@@ -182,17 +182,17 @@ func TestMergeConfig(t *testing.T) {
 			name: "explicitly enabled flags stay enabled",
 			user: &WorkflowsConfig{
 				Active:                             true,
-				ShouldRestartFailed:                boolPtr(true),
-				ShouldReactivateSuspendedWorkflows: boolPtr(true),
-				SkipArchive:                        boolPtr(true),
-				DoMergeOnePrPerDayIfNoActionToday:  boolPtr(true),
+				ShouldRestartFailed:                new(true),
+				ShouldReactivateSuspendedWorkflows: new(true),
+				SkipArchive:                        new(true),
+				DoMergeOnePrPerDayIfNoActionToday:  new(true),
 				Last:                               "1d",
 			},
 			want: &WorkflowsConfig{
-				ShouldRestartFailed:                boolPtr(true),
-				ShouldReactivateSuspendedWorkflows: boolPtr(true),
-				SkipArchive:                        boolPtr(true),
-				DoMergeOnePrPerDayIfNoActionToday:  boolPtr(true),
+				ShouldRestartFailed:                new(true),
+				ShouldReactivateSuspendedWorkflows: new(true),
+				SkipArchive:                        new(true),
+				DoMergeOnePrPerDayIfNoActionToday:  new(true),
 				Last:                               "1d",
 			},
 		},
@@ -228,7 +228,7 @@ func TestMergeConfig(t *testing.T) {
 
 func TestRedactTelegramError(t *testing.T) {
 	const (
-		token       = "123456:AAH-secret"
+		token       = "123456:AAH-secret" //nolint:gosec // fake token
 		requestURL  = "https://api.telegram.org/bot" + token + "/sendMessage"
 		redactedURL = "https://api.telegram.org/bot***/sendMessage"
 	)

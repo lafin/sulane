@@ -2,11 +2,12 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"sync"
 	"time"
 
-	"github.com/google/go-github/v62/github"
+	"github.com/google/go-github/v94/github"
 	"github.com/thoas/go-funk"
 )
 
@@ -35,7 +36,7 @@ func reactivateSuspendedWorkflows(ctx context.Context, client *github.Client, ta
 	for {
 		workflows, resp, err := client.Actions.ListWorkflows(ctx, task.owner, task.repo, opt)
 		if err != nil {
-			return err
+			return fmt.Errorf("list workflows: %w", err)
 		}
 		for _, workflow := range workflows.Workflows {
 			if workflow.GetState() != "disabled_inactivity" {
@@ -79,7 +80,7 @@ func getWorkflowRuns(ctx context.Context, client *github.Client, task Task) ([]*
 		for range maxWorkflowRunPages {
 			workflowRuns, resp, err := client.Actions.ListRepositoryWorkflowRuns(ctx, task.owner, task.repo, opt)
 			if err != nil {
-				return nil, err
+				return nil, fmt.Errorf("list workflow runs: %w", err)
 			}
 			runs = append(runs, workflowRuns.WorkflowRuns...)
 			if resp.NextPage == 0 {
@@ -143,7 +144,7 @@ func listOrgRepositories(ctx context.Context, client *github.Client, org string)
 	for {
 		pageRepos, resp, err := client.Repositories.ListByOrg(ctx, org, opt)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("list organization repositories: %w", err)
 		}
 		repos = append(repos, pageRepos...)
 		if resp.NextPage == 0 {
@@ -162,7 +163,7 @@ func listOwnRepositories(ctx context.Context, client *github.Client) ([]*github.
 	for {
 		pageRepos, resp, err := client.Repositories.ListByAuthenticatedUser(ctx, opt)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("list own repositories: %w", err)
 		}
 		repos = append(repos, pageRepos...)
 		if resp.NextPage == 0 {
@@ -178,7 +179,7 @@ func listOrganizations(ctx context.Context, client *github.Client) ([]*github.Or
 	for {
 		pageOrgs, resp, err := client.Organizations.List(ctx, "", opt)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("list organizations: %w", err)
 		}
 		orgs = append(orgs, pageOrgs...)
 		if resp.NextPage == 0 {
@@ -237,7 +238,7 @@ func GetWorkflowsStatus(ctx context.Context, client *github.Client, userLogin st
 	}
 	orgs, err := listOrganizations(ctx, client)
 	if err != nil {
-		log.Printf("listing organizations: %v", err)
+		log.Println(err)
 	}
 	for _, org := range orgs {
 		if err := addTasksForLogin(ctx, client, &tasks, "", org.GetLogin()); err != nil {

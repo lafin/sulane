@@ -3,11 +3,13 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
 
-	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
+	tgbotapi "github.com/OvyFlash/telegram-bot-api"
+	"github.com/google/go-github/v94/github"
 	"gopkg.in/yaml.v3"
 )
 
@@ -39,11 +41,6 @@ type Config struct {
 	Searches       *[]SearchConfig  `yaml:"searches"`
 }
 
-// boolPtr returns a pointer to value, used to express config defaults.
-func boolPtr(value bool) *bool {
-	return &value
-}
-
 // boolValue dereferences an optional config flag; an unset flag is false.
 func boolValue(value *bool) bool {
 	return value != nil && *value
@@ -51,22 +48,23 @@ func boolValue(value *bool) bool {
 
 // MergeConfig merges the default config with the user config
 func MergeConfig(config, defaultConfig *Config) *Config {
-	if config.Workflows != nil && defaultConfig != nil && defaultConfig.Workflows != nil {
-		if config.Workflows.ShouldRestartFailed == nil {
-			config.Workflows.ShouldRestartFailed = defaultConfig.Workflows.ShouldRestartFailed
-		}
-		if config.Workflows.ShouldReactivateSuspendedWorkflows == nil {
-			config.Workflows.ShouldReactivateSuspendedWorkflows = defaultConfig.Workflows.ShouldReactivateSuspendedWorkflows
-		}
-		if config.Workflows.Last == "" {
-			config.Workflows.Last = defaultConfig.Workflows.Last
-		}
-		if config.Workflows.SkipArchive == nil {
-			config.Workflows.SkipArchive = defaultConfig.Workflows.SkipArchive
-		}
-		if config.Workflows.DoMergeOnePrPerDayIfNoActionToday == nil {
-			config.Workflows.DoMergeOnePrPerDayIfNoActionToday = defaultConfig.Workflows.DoMergeOnePrPerDayIfNoActionToday
-		}
+	if config.Workflows == nil || defaultConfig == nil || defaultConfig.Workflows == nil {
+		return config
+	}
+	if config.Workflows.ShouldRestartFailed == nil {
+		config.Workflows.ShouldRestartFailed = defaultConfig.Workflows.ShouldRestartFailed
+	}
+	if config.Workflows.ShouldReactivateSuspendedWorkflows == nil {
+		config.Workflows.ShouldReactivateSuspendedWorkflows = defaultConfig.Workflows.ShouldReactivateSuspendedWorkflows
+	}
+	if config.Workflows.Last == "" {
+		config.Workflows.Last = defaultConfig.Workflows.Last
+	}
+	if config.Workflows.SkipArchive == nil {
+		config.Workflows.SkipArchive = defaultConfig.Workflows.SkipArchive
+	}
+	if config.Workflows.DoMergeOnePrPerDayIfNoActionToday == nil {
+		config.Workflows.DoMergeOnePrPerDayIfNoActionToday = defaultConfig.Workflows.DoMergeOnePrPerDayIfNoActionToday
 	}
 	return config
 }
@@ -75,11 +73,11 @@ func MergeConfig(config, defaultConfig *Config) *Config {
 func defaultConfig() *Config {
 	return &Config{
 		Workflows: &WorkflowsConfig{
-			ShouldRestartFailed:                boolPtr(false),
-			ShouldReactivateSuspendedWorkflows: boolPtr(true),
+			ShouldRestartFailed:                new(false),
+			ShouldReactivateSuspendedWorkflows: new(true),
 			Last:                               "30d",
-			SkipArchive:                        boolPtr(true),
-			DoMergeOnePrPerDayIfNoActionToday:  boolPtr(false),
+			SkipArchive:                        new(true),
+			DoMergeOnePrPerDayIfNoActionToday:  new(false),
 		},
 	}
 }
@@ -88,17 +86,88 @@ func defaultConfig() *Config {
 func ReadConfig(filename string) (*Config, error) {
 	file, err := os.Open(filepath.Clean(filename))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("open config: %w", err)
 	}
 	defer file.Close()
 
 	decoder := yaml.NewDecoder(file)
 	config := &Config{}
 	if err := decoder.Decode(config); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("decode config: %w", err)
 	}
 
 	return MergeConfig(config, defaultConfig()), nil
+}
+
+// isActive reports whether the workflows section is present and enabled.
+func (w *WorkflowsConfig) isActive() bool {
+	return w != nil && w.Active
+}
+
+// withTelegram adds the Telegram bot and chat to the context when both are configured.
+func withTelegram(ctx context.Context, config *Config) context.Context {
+	if config.TelegramToken == "" || config.TelegramChatID == "" {
+		return ctx
+	}
+	bot, err := tgbotapi.NewBotAPI(config.TelegramToken)
+	if err != nil {
+		// A Telegram misconfiguration must not abort the GitHub work.
+		log.Printf("telegram: api: %s", redactTelegramError(err, config.TelegramToken))
+		return ctx
+	}
+	ctx = AddAnyArgToContext(ctx, keyBot, bot)
+	return AddStringArgToContext(ctx, keyChatID, config.TelegramChatID)
+}
+
+// processWorkflows runs the workflows section of the config.
+func processWorkflows(ctx context.Context, client *github.Client, login string, workflows *WorkflowsConfig) {
+	ctx = AddBoolArgToContext(ctx, keyShouldRestartFailed, boolValue(workflows.ShouldRestartFailed))
+	ctx = AddBoolArgToContext(ctx, keyShouldReactivateSuspendedWorkflows, boolValue(workflows.ShouldReactivateSuspendedWorkflows))
+	ctx = AddStringArgToContext(ctx, keyLast, workflows.Last)
+	ctx = AddBoolArgToContext(ctx, keySkipArchive, boolValue(workflows.SkipArchive))
+
+	if boolValue(workflows.DoMergeOnePrPerDayIfNoActionToday) {
+		DoMergeOnePrPerDayIfNoActionToday(ctx, client, login)
+	}
+	GetWorkflowsStatus(ctx, client, login)
+}
+
+// processConfig runs every active section of the config.
+func processConfig(ctx context.Context, client *github.Client, config *Config) {
+	if config.Workflows.isActive() {
+		processWorkflows(ctx, client, config.GithubLogin, config.Workflows)
+	}
+	if config.Searches == nil {
+		return
+	}
+	for _, search := range *config.Searches {
+		if !search.Active {
+			continue
+		}
+		searchCtx := AddStringArgToContext(ctx, keyQuery, search.Query)
+		searchCtx = AddStringArgToContext(searchCtx, keyShouldAutoApproveIfReviewedBy, search.ShouldAutoApproveIfReviewedBy)
+		searchCtx = AddStringArgToContext(searchCtx, keyShouldAutoApproveIfCreatedBy, search.ShouldAutoApproveIfCreatedBy)
+		AutoApprovePullRequests(searchCtx, client)
+	}
+}
+
+// run validates the config, connects the clients and processes the config.
+func run(ctx context.Context, config *Config) error {
+	if config.GithubLogin == "" || config.GithubToken == "" {
+		log.Println("You must specify a GitHub login and a GitHub token in the config file.")
+		return nil
+	}
+	if config.Workflows.isActive() {
+		if _, err := parseDaysNumberFlag(config.Workflows.Last); err != nil {
+			return fmt.Errorf("workflows config: %w", err)
+		}
+	}
+	client, err := GetClient(config.GithubToken)
+	if err != nil {
+		return fmt.Errorf("github: %w", err)
+	}
+	processConfig(withTelegram(ctx, config), client, config)
+	return nil
 }
 
 func main() {
@@ -111,57 +180,9 @@ func main() {
 	if err != nil {
 		log.Fatalf("Error reading config file: %v", err)
 	}
-
-	if config.GithubLogin == "" || config.GithubToken == "" {
-		log.Println("You must specify a GitHub login and a GitHub token in the config file.")
-		return
-	}
-
-	workflowsActive := config.Workflows != nil && config.Workflows.Active
-	if workflowsActive {
-		if _, err := parseDaysNumberFlag(config.Workflows.Last); err != nil {
-			log.Fatalf("Error in the workflows config: %v", err)
-		}
-	}
-
-	baseCtx := context.Background()
-	client := GetClient(baseCtx, config.GithubToken)
-
-	if config.TelegramToken != "" && config.TelegramChatID != "" {
-		bot, err := tgbotapi.NewBotAPI(config.TelegramToken)
-		if err != nil {
-			// A Telegram misconfiguration must not abort the GitHub work.
-			log.Printf("telegram: api: %s", redactTelegramError(err, config.TelegramToken))
-		} else {
-			baseCtx = AddAnyArgToContext(baseCtx, keyBot, bot)
-			baseCtx = AddStringArgToContext(baseCtx, keyChatID, config.TelegramChatID)
-		}
-	}
-
-	baseCtx = AddBoolArgToContext(baseCtx, keyVerbose, *verboseValue)
-	baseCtx = AddBoolArgToContext(baseCtx, keyDry, *dryValue)
-
-	if workflowsActive {
-		workflowsCtx := AddBoolArgToContext(baseCtx, keyShouldRestartFailed, boolValue(config.Workflows.ShouldRestartFailed))
-		workflowsCtx = AddBoolArgToContext(workflowsCtx, keyShouldReactivateSuspendedWorkflows, boolValue(config.Workflows.ShouldReactivateSuspendedWorkflows))
-		workflowsCtx = AddStringArgToContext(workflowsCtx, keyLast, config.Workflows.Last)
-		workflowsCtx = AddBoolArgToContext(workflowsCtx, keySkipArchive, boolValue(config.Workflows.SkipArchive))
-
-		if boolValue(config.Workflows.DoMergeOnePrPerDayIfNoActionToday) {
-			DoMergeOnePrPerDayIfNoActionToday(workflowsCtx, client, config.GithubLogin)
-		}
-		GetWorkflowsStatus(workflowsCtx, client, config.GithubLogin)
-	}
-
-	if config.Searches != nil {
-		for _, search := range *config.Searches {
-			if !search.Active {
-				continue
-			}
-			searchCtx := AddStringArgToContext(baseCtx, keyQuery, search.Query)
-			searchCtx = AddStringArgToContext(searchCtx, keyShouldAutoApproveIfReviewedBy, search.ShouldAutoApproveIfReviewedBy)
-			searchCtx = AddStringArgToContext(searchCtx, keyShouldAutoApproveIfCreatedBy, search.ShouldAutoApproveIfCreatedBy)
-			AutoApprovePullRequests(searchCtx, client)
-		}
+	ctx := AddBoolArgToContext(context.Background(), keyVerbose, *verboseValue)
+	ctx = AddBoolArgToContext(ctx, keyDry, *dryValue)
+	if err := run(ctx, config); err != nil {
+		log.Fatalf("Error: %v", err)
 	}
 }

@@ -1,0 +1,1 @@
+# CRAP offenders accepted when the crap linter landed (see .golangci.yaml). Only shrinks: fix a function, delete its line.

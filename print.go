@@ -3,7 +3,7 @@ package main
 import (
 	"fmt"
 
-	"github.com/google/go-github/v62/github"
+	"github.com/google/go-github/v94/github"
 	"github.com/thoas/go-funk"
 )
 
@@ -25,14 +25,15 @@ func PrintRunnersStatus(task Task, runs []*github.WorkflowRun) {
 	fmt.Printf("%s/%s\n", task.owner, task.repo)
 	for _, run := range runs {
 		symbol := fillCircle
-		if run.GetConclusion() == "success" {
+		switch {
+		case run.GetConclusion() == "success":
 			fmt.Print(colorGreen)
-		} else if run.GetConclusion() == "failure" {
+		case run.GetConclusion() == "failure":
 			fmt.Print(colorRed)
-		} else if funk.ContainsString([]string{"in_progress", "queued"}, run.GetStatus()) {
+		case funk.ContainsString([]string{"in_progress", "queued"}, run.GetStatus()):
 			symbol = emptyCircle
 			fmt.Print(colorGray)
-		} else {
+		default:
 			fmt.Print(colorWhite)
 		}
 		fmt.Printf("  %s %s %s %s %s", symbol, run.GetName(), run.GetStatus(), run.GetConclusion(), run.GetCreatedAt())

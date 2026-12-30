@@ -1,20 +1,17 @@
 package main
 
 import (
-	"context"
-	"net/http"
+	"fmt"
 	"time"
 
-	"github.com/google/go-github/v62/github"
-	"golang.org/x/oauth2"
+	"github.com/google/go-github/v94/github"
 )
 
 // GetClient - get github client instance
-func GetClient(ctx context.Context, githubToken string) *github.Client {
-	oauth2Token := oauth2.StaticTokenSource(
-		&oauth2.Token{AccessToken: githubToken},
-	)
-	base := &http.Client{Timeout: 30 * time.Second}
-	oauth2Client := oauth2.NewClient(context.WithValue(ctx, oauth2.HTTPClient, base), oauth2Token)
-	return github.NewClient(oauth2Client)
+func GetClient(githubToken string) (*github.Client, error) {
+	client, err := github.NewClient(github.WithAuthToken(githubToken), github.WithTimeout(30*time.Second))
+	if err != nil {
+		return nil, fmt.Errorf("new client: %w", err)
+	}
+	return client, nil
 }

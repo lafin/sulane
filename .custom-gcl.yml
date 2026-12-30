@@ -1,0 +1,7 @@
+# `golangci-lint custom` builds ./bin/custom-gcl: golangci-lint plus the `crap` plugin (github.com/better-than-yours/craplint).
+version: v2.16.0
+name: custom-gcl
+destination: ./bin
+plugins:
+  - module: github.com/better-than-yours/craplint
+    version: v0.1.0

@@ -1,6 +1,15 @@
-.env
 .DS_Store
-.eslintcache
+.env
 .vscode
+
+# Real tokens
 config.yaml
-sulane
+
+# Build output: `go build` binary, `make lint` golangci-lint binary
+/sulane
+/bin/
+
+# coverage*.out: `make lint` profile, temp and file-list stamp
+/coverage.out
+/coverage.tmp.out
+/coverage.files.out

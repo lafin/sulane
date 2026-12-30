@@ -7,7 +7,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/google/go-github/v62/github"
+	"github.com/google/go-github/v94/github"
 	"github.com/thoas/go-funk"
 )
 
@@ -39,7 +39,7 @@ func ProcessingWorkflowRuns(task Task, runs []*github.WorkflowRun) ([]*github.Wo
 		return nil, err
 	}
 	sort.Slice(runs, func(i, j int) bool {
-		return runs[i].GetCreatedAt().Time.After(runs[j].GetCreatedAt().Time)
+		return runs[i].GetCreatedAt().After(runs[j].GetCreatedAt().Time)
 	})
 	var foundRuns []string
 	startFromDate := time.Now().Add(-(1 * time.Duration(daysNumber) * 24 * time.Hour))
