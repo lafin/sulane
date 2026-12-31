@@ -1,0 +1,15 @@
+[Unit]
+Description=sulane watcher (%i)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/sulane -watch 1m -verbose=false -config ${CREDENTIALS_DIRECTORY}/config.yaml
+# Readable by root only; the service gets a private copy.
+LoadCredential=config.yaml:/etc/sulane/%i.yaml
+DynamicUser=yes
+Restart=on-failure
+RestartSec=1m
+
+[Install]
+WantedBy=multi-user.target

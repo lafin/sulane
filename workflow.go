@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -18,6 +19,8 @@ const (
 	maxWorkflowRunPages = 5
 	// maxConcurrentRepos bounds parallel repository workers to stay below GitHub secondary rate limits.
 	maxConcurrentRepos = 8
+	// maxRunAttempts is the attempt after which a failed run is left alone, so a broken workflow is not restarted forever.
+	maxRunAttempts = 3
 )
 
 // Task - struct of a task
@@ -52,9 +55,7 @@ func reactivateSuspendedWorkflows(ctx context.Context, client *github.Client, ta
 				log.Println(err.Error())
 				continue
 			}
-			if task.verbose {
-				PrintReactivateWorkflowsStatus(task, workflow)
-			}
+			PrintReactivateWorkflowsStatus(task, workflow)
 		}
 		if resp.NextPage == 0 {
 			break
@@ -97,13 +98,22 @@ func restartFailedRuns(ctx context.Context, client *github.Client, task Task, ru
 		if run.GetConclusion() != "failure" {
 			continue
 		}
+		attempt := run.GetRunAttempt()
+		if attempt < 1 || attempt >= maxRunAttempts {
+			if task.verbose {
+				log.Printf("%s/%s - not restarting run %q (%d): attempt %d of %d", task.owner, task.repo, run.GetName(), run.GetID(), attempt, maxRunAttempts)
+			}
+			continue
+		}
 		if task.dry {
 			log.Printf("[dry] %s/%s - run %q (%d) would be restarted", task.owner, task.repo, run.GetName(), run.GetID())
 			continue
 		}
 		if _, err := client.Actions.RerunWorkflowByID(ctx, task.owner, task.repo, run.GetID()); err != nil {
 			log.Printf("%s/%s: %v", task.owner, task.repo, err)
+			continue
 		}
+		log.Printf("%s/%s - run %q (%d) was restarted after attempt %d", task.owner, task.repo, run.GetName(), run.GetID(), attempt)
 	}
 }
 
@@ -189,6 +199,31 @@ func listOrganizations(ctx context.Context, client *github.Client) ([]*github.Or
 	}
 }
 
+// splitRepo splits an "owner/repo" config entry; ok is false for any other format.
+func splitRepo(fullName string) (owner, repo string, ok bool) {
+	owner, repo, ok = strings.Cut(fullName, "/")
+	return owner, repo, ok && owner != "" && repo != "" && !strings.Contains(repo, "/")
+}
+
+// listConfiguredRepositories fetches the repositories named in the config; one that fails is logged and left out.
+func listConfiguredRepositories(ctx context.Context, client *github.Client, fullNames []string) []*github.Repository {
+	repos := make([]*github.Repository, 0, len(fullNames))
+	for _, fullName := range fullNames {
+		owner, name, ok := splitRepo(fullName)
+		if !ok {
+			log.Printf("skipping repository %q: want owner/repo", fullName)
+			continue
+		}
+		repo, _, err := client.Repositories.Get(ctx, owner, name)
+		if err != nil {
+			log.Printf("%s: %v", fullName, err)
+			continue
+		}
+		repos = append(repos, repo)
+	}
+	return repos
+}
+
 func addTasksForLogin(ctx context.Context, client *github.Client, tasks *[]Task, userLogin, org string) error {
 	var repos []*github.Repository
 	var err error
@@ -202,6 +237,12 @@ func addTasksForLogin(ctx context.Context, client *github.Client, tasks *[]Task,
 	if err != nil {
 		return err
 	}
+	appendTasks(ctx, tasks, repos, fallbackOwner)
+	return nil
+}
+
+// appendTasks adds a task for every repository, leaving out archived ones when configured.
+func appendTasks(ctx context.Context, tasks *[]Task, repos []*github.Repository, fallbackOwner string) {
 	if GetBoolArgFromContext(ctx, keySkipArchive) {
 		repos = funk.Filter(repos, func(repo *github.Repository) bool {
 			return !repo.GetArchived()
@@ -227,12 +268,16 @@ func addTasksForLogin(ctx context.Context, client *github.Client, tasks *[]Task,
 			last:                               last,
 		})
 	}
-	return nil
 }
 
-// GetWorkflowsStatus - get workflows status
-func GetWorkflowsStatus(ctx context.Context, client *github.Client, userLogin string) {
+// listTasks returns the tasks of the configured repositories or, when none are configured, of every repository owned by
+// the user and their organizations.
+func listTasks(ctx context.Context, client *github.Client, userLogin string) []Task {
 	tasks := []Task{}
+	if fullNames, _ := GetAnyArgFromContext(ctx, keyRepos).([]string); len(fullNames) > 0 {
+		appendTasks(ctx, &tasks, listConfiguredRepositories(ctx, client, fullNames), "")
+		return tasks
+	}
 	if err := addTasksForLogin(ctx, client, &tasks, userLogin, ""); err != nil {
 		log.Printf("%s: %v", userLogin, err)
 	}
@@ -245,6 +290,12 @@ func GetWorkflowsStatus(ctx context.Context, client *github.Client, userLogin st
 			log.Printf("%s: %v", org.GetLogin(), err)
 		}
 	}
+	return tasks
+}
+
+// GetWorkflowsStatus - get workflows status
+func GetWorkflowsStatus(ctx context.Context, client *github.Client, userLogin string) {
+	tasks := listTasks(ctx, client, userLogin)
 	var wg sync.WaitGroup
 	semaphore := make(chan struct{}, maxConcurrentRepos)
 	for _, task := range tasks {

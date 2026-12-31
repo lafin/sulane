@@ -93,7 +93,10 @@ func TestDoMergeOnePrPerDayIfNoActionToday(t *testing.T) {
 }
 
 func TestAutoApprovePullRequests(t *testing.T) {
-	const review = `[{"user":{"login":"trusted"},"state":"APPROVED","commit_id":%q}]`
+	const (
+		review    = `[{"user":{"login":"trusted"},"state":"APPROVED","commit_id":%q}]`
+		ownReview = `[{"user":{"login":"Operator"},"state":%q,"commit_id":%q}]`
+	)
 	tests := []struct {
 		name, createdBy, reviewedBy, headSHA, reviews string
 		dry                                           bool
@@ -106,11 +109,17 @@ func TestAutoApprovePullRequests(t *testing.T) {
 		{name: "no criterion", headSHA: "abc", reviews: fmt.Sprintf(review, "abc")},
 		{name: "unknown head", createdBy: "me", reviews: `[]`},
 		{name: "dry run", createdBy: "me", headSHA: "abc", reviews: `[]`, dry: true},
+		{name: "already approved head", createdBy: "me", headSHA: "abc", reviews: fmt.Sprintf(ownReview, "APPROVED", "abc")},
+		{name: "own approval dismissed", createdBy: "me", headSHA: "abc", reviews: fmt.Sprintf(ownReview, "DISMISSED", "abc")},
+		{name: "approved older commit", createdBy: "me", headSHA: "abc", reviews: fmt.Sprintf(ownReview, "APPROVED", "old"), want: []string{approveWrite}},
+		{name: "commented on head", createdBy: "me", headSHA: "abc", reviews: fmt.Sprintf(ownReview, "COMMENTED", "abc"), want: []string{approveWrite}},
+		{name: "unreadable reviews", createdBy: "me", headSHA: "abc", reviews: `broken`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			client, writes := fakeGitHub(t, "me", "clean", tt.headSHA, tt.reviews)
 			ctx := AddBoolArgToContext(context.Background(), keyVerbose, true)
+			ctx = AddStringArgToContext(ctx, keyLogin, "operator")
 			ctx = AddBoolArgToContext(ctx, keyDry, tt.dry)
 			ctx = AddStringArgToContext(ctx, keyShouldAutoApproveIfCreatedBy, tt.createdBy)
 			ctx = AddStringArgToContext(ctx, keyShouldAutoApproveIfReviewedBy, tt.reviewedBy)
@@ -130,9 +139,9 @@ func TestGetWorkflowsStatus(t *testing.T) {
 		enableOld  = "PUT /repos/me/old/actions/workflows/4/enable"
 		noneListed = `{}`
 	)
-	run := func(id int, name, branch, conclusion string, age time.Duration) string {
-		return fmt.Sprintf(`{"id":%d,"name":%q,"head_branch":%q,"conclusion":%q,"created_at":%q}`,
-			id, name, branch, conclusion, time.Now().Add(-age).Format(time.RFC3339))
+	run := func(id, workflowID int, name, branch, conclusion string, age time.Duration) string {
+		return fmt.Sprintf(`{"id":%d,"workflow_id":%d,"name":%q,"head_branch":%q,"conclusion":%q,"created_at":%q,"run_attempt":1}`,
+			id, workflowID, name, branch, conclusion, time.Now().Add(-age).Format(time.RFC3339))
 	}
 	replies := map[string]string{
 		// "broken" has no workflow endpoints, so its requests fail; the other repositories must still be processed.
@@ -143,22 +152,28 @@ func TestGetWorkflowsStatus(t *testing.T) {
 		"/repos/me/r/actions/workflows": `{"workflows":[{"id":1,"state":"disabled_inactivity"},
 			{"id":2,"state":"active"},{"id":3,"state":"disabled_manually"}]}`,
 		"/repos/me/r/actions/runs": `{"workflow_runs":[` + strings.Join([]string{
-			run(9, "ci", "main", "failure", 2*time.Hour),
-			run(10, "ci", "main", "failure", time.Hour),
-			run(11, "lint", "main", "success", time.Hour),
-			run(12, "lint", "main", "failure", 2*time.Hour),
-			run(13, "pr", "feature", "failure", time.Hour),
+			run(9, 1, "ci", "main", "failure", 2*time.Hour),
+			run(10, 1, "ci", "main", "failure", time.Hour),
+			run(11, 2, "lint", "main", "success", time.Hour),
+			run(12, 2, "lint", "main", "failure", 2*time.Hour),
+			run(13, 3, "pr", "feature", "failure", time.Hour),
+			strings.Replace(run(14, 4, "exhausted", "main", "failure", time.Hour), `"run_attempt":1`, `"run_attempt":3`, 1),
+			strings.Replace(run(15, 5, "unknown attempt", "main", "failure", time.Hour), `,"run_attempt":1`, "", 1),
 		}, ",") + `]}`,
+		"/repos/me/r":                     `{"name":"r","owner":{"login":"me"}}`,
+		"/repos/me/old":                   `{"name":"old","owner":{"login":"me"},"archived":true}`,
 		"/repos/me/old/actions/workflows": `{"workflows":[{"id":4,"state":"disabled_inactivity"}]}`,
 		"/repos/me/old/actions/runs":      noneListed,
 		"/repos/acme/o/actions/workflows": noneListed,
-		"/repos/acme/o/actions/runs":      `{"workflow_runs":[` + run(20, "ci", "master", "failure", time.Hour) + `]}`,
+		"/repos/acme/o/actions/runs":      `{"workflow_runs":[` + run(20, 1, "ci", "master", "failure", time.Hour) + `]}`,
 	}
 	tests := []struct {
 		name                                     string
 		restart, reactivate, includeArchive, dry bool
+		repos                                    []string
 		want                                     []string
 	}{
+		{name: "listed repositories only", restart: true, reactivate: true, repos: []string{"me/missing", "bad", "me/old", "me/r"}, want: []string{rerun, enable}},
 		{name: "restart and reactivate", restart: true, reactivate: true, want: []string{rerunOrg, rerun, enable}},
 		{name: "restart only", restart: true, want: []string{rerunOrg, rerun}},
 		{name: "reactivate only", reactivate: true, want: []string{enable}},
@@ -175,6 +190,7 @@ func TestGetWorkflowsStatus(t *testing.T) {
 			ctx = AddBoolArgToContext(ctx, keyShouldReactivateSuspendedWorkflows, tt.reactivate)
 			ctx = AddBoolArgToContext(ctx, keySkipArchive, !tt.includeArchive)
 			ctx = AddStringArgToContext(ctx, keyLast, "30d")
+			ctx = AddAnyArgToContext(ctx, keyRepos, tt.repos)
 			GetWorkflowsStatus(ctx, client, "me")
 			slices.Sort(*writes) // repositories are processed concurrently
 			if !slices.Equal(*writes, tt.want) {
@@ -216,11 +232,11 @@ func TestProcessConfig(t *testing.T) {
 }
 
 func TestRunStopsBeforeConnecting(t *testing.T) {
-	if err := run(context.Background(), &Config{GithubLogin: "me"}); err != nil {
+	if err := run(context.Background(), &Config{GithubLogin: "me"}, 0); err != nil {
 		t.Errorf("run without a token = %v, want nil", err)
 	}
 	config := &Config{GithubLogin: "me", GithubToken: "t", Workflows: &WorkflowsConfig{Active: true, Last: "soon"}}
-	if err := run(context.Background(), config); err == nil {
+	if err := run(context.Background(), config, 0); err == nil {
 		t.Error("run with an invalid last flag = nil, want an error")
 	}
 }

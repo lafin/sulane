@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"slices"
 	"strings"
 
 	"github.com/google/go-github/v94/github"
@@ -116,6 +117,16 @@ func hasCurrentHeadApprovalBy(reviews []*github.PullRequestReview, login, headSH
 	return strings.ToUpper(last.GetState()) == "APPROVED" && last.GetCommitID() == headSHA
 }
 
+// hasReviewedHead - report whether login already gave a verdict on headSHA. A dismissed approval
+// and requested changes count too: repeating the approval would override a human decision
+func hasReviewedHead(reviews []*github.PullRequestReview, login, headSHA string) bool {
+	return slices.ContainsFunc(reviews, func(review *github.PullRequestReview) bool {
+		state := strings.ToUpper(review.GetState())
+		return strings.EqualFold(review.GetUser().GetLogin(), login) && review.GetCommitID() == headSHA &&
+			state != "COMMENTED" && state != "PENDING"
+	})
+}
+
 // autoApprovePullRequest - approve one search result when it meets a configured criterion
 func autoApprovePullRequest(ctx context.Context, client *github.Client, pr *github.Issue) {
 	verbose := GetBoolArgFromContext(ctx, keyVerbose)
@@ -147,22 +158,23 @@ func autoApprovePullRequest(ctx context.Context, client *github.Client, pr *gith
 		return
 	}
 
-	approve := false
-	switch {
-	case shouldAutoApproveIfCreatedBy != "" && pr.GetUser().GetLogin() == shouldAutoApproveIfCreatedBy:
-		approve = true
-	case shouldAutoApproveIfReviewedBy != "":
-		reviews, err := listPullRequestReviews(ctx, client, owner, repo, pr.GetNumber())
-		if err != nil {
-			log.Printf("list reviews of %s/%s#%d: %v", owner, repo, pr.GetNumber(), err)
-			return
-		}
-		approve = hasCurrentHeadApprovalBy(reviews, shouldAutoApproveIfReviewedBy, headSHA)
-		if !approve && verbose {
-			log.Printf("skipping %s: no approval of %s for head %s", pr.GetHTMLURL(), shouldAutoApproveIfReviewedBy, headSHA)
-		}
+	reviews, err := listPullRequestReviews(ctx, client, owner, repo, pr.GetNumber())
+	if err != nil {
+		log.Printf("list reviews of %s/%s#%d: %v", owner, repo, pr.GetNumber(), err)
+		return
 	}
-	if !approve {
+	reason := ""
+	switch {
+	case hasReviewedHead(reviews, GetStringArgFromContext(ctx, keyLogin), headSHA):
+		reason = "already reviewed"
+	case shouldAutoApproveIfCreatedBy != "" && pr.GetUser().GetLogin() == shouldAutoApproveIfCreatedBy:
+	case !hasCurrentHeadApprovalBy(reviews, shouldAutoApproveIfReviewedBy, headSHA):
+		reason = "no approval criterion met"
+	}
+	if reason != "" {
+		if verbose {
+			log.Printf("skipping %s: %s at head %s", pr.GetHTMLURL(), reason, headSHA)
+		}
 		return
 	}
 
@@ -174,9 +186,7 @@ func autoApprovePullRequest(ctx context.Context, client *github.Client, pr *gith
 		log.Printf("approve %s/%s#%d: %v", owner, repo, pr.GetNumber(), err)
 		return
 	}
-	if verbose {
-		PrintPullRequestApproveStatus(pr)
-	}
+	PrintPullRequestApproveStatus(pr)
 	SendTelegramMessage(ctx, fmt.Sprintf("Approved PR: %s\n%s", pr.GetHTMLURL(), pr.GetTitle()))
 }
 

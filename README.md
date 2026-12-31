@@ -16,9 +16,38 @@ Usage of sulane:
     	dry run mode
   -verbose
     	verbose mode (default true)
+  -watch duration
+    	keep running and check again at this interval, at least 1m (default: check once and exit)
 ```
 
 Use `-dry` to log what would be restarted, reactivated, approved or merged without doing it.
+
+A failed run is restarted up to its third attempt and then left alone. A pull request is approved at most once per head commit, also when that approval was dismissed.
+
+### Run continuously
+
+`sulane -watch 1m` checks every minute until it is stopped. It needs no webhook, open port or admin rights, and responses that did not change do not count against the GitHub rate limit.
+
+- The `workflows` section must name its `repos`.
+- `do_merge_one_pr_per_day_if_no_action_today` is ignored. Schedule a separate run without `-watch` late in the day for it.
+- Run one process per GitHub account, each with its own config file.
+
+On a Raspberry Pi or another Linux machine with systemd, `sulane@.service` runs `/etc/sulane/<name>.yaml`:
+
+```sh
+# on the development machine; use GOARCH=arm GOARM=7 for a 32-bit system
+$ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o bin/sulane-linux .
+$ scp bin/sulane-linux sulane@.service pi:
+
+# on the Raspberry Pi
+$ sudo install -m 755 sulane-linux /usr/local/bin/sulane
+$ sudo install -m 644 sulane@.service /etc/systemd/system/
+$ sudo install -d -m 700 /etc/sulane
+$ sudoedit /etc/sulane/work.yaml
+$ sudo systemctl daemon-reload
+$ sudo systemctl enable --now sulane@work
+$ journalctl -fu sulane@work
+```
 
 ### Config file
 
@@ -34,6 +63,7 @@ telegram_chat_id: "your-telegram-chat-id" # numeric
 #   should_restart_failed: false
 #   should_reactivate_suspended_workflows: true
 #   last: "30d" # number of days to look back
+#   repos: ["owner/repo"] # leave out for every repository you and your organizations own; required with -watch
 #   skip_archive: true
 #   do_merge_one_pr_per_day_if_no_action_today: false # approves and merges one PR labeled "automated pr"
 # searches:

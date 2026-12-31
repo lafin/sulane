@@ -5,6 +5,8 @@ import "context"
 type contextKey string
 
 const (
+	keyLogin                              contextKey = "login"
+	keyRepos                              contextKey = "repos"
 	keyVerbose                            contextKey = "verbose"
 	keyDry                                contextKey = "dry"
 	keyShouldRestartFailed                contextKey = "shouldRestartFailed"

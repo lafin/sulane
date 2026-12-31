@@ -41,7 +41,7 @@ func ProcessingWorkflowRuns(task Task, runs []*github.WorkflowRun) ([]*github.Wo
 	sort.Slice(runs, func(i, j int) bool {
 		return runs[i].GetCreatedAt().After(runs[j].GetCreatedAt().Time)
 	})
-	var foundRuns []string
+	var foundWorkflows []int64
 	startFromDate := time.Now().Add(-(1 * time.Duration(daysNumber) * 24 * time.Hour))
 	filteredRuns := funk.Filter(runs, func(run *github.WorkflowRun) bool {
 		if startFromDate.After(run.GetCreatedAt().Time) {
@@ -50,10 +50,10 @@ func ProcessingWorkflowRuns(task Task, runs []*github.WorkflowRun) ([]*github.Wo
 		if !funk.ContainsString(mainBranches, run.GetHeadBranch()) {
 			return false
 		}
-		if funk.ContainsString(foundRuns, run.GetName()) {
+		if funk.ContainsInt64(foundWorkflows, run.GetWorkflowID()) {
 			return false
 		}
-		foundRuns = append(foundRuns, run.GetName())
+		foundWorkflows = append(foundWorkflows, run.GetWorkflowID()) // not the name: a workflow can name every run differently
 		return true
 	}).([]*github.WorkflowRun)
 	return filteredRuns, nil

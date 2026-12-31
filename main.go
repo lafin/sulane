@@ -2,11 +2,16 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"syscall"
+	"time"
 
 	tgbotapi "github.com/OvyFlash/telegram-bot-api"
 	"github.com/google/go-github/v94/github"
@@ -19,8 +24,10 @@ type WorkflowsConfig struct {
 	ShouldRestartFailed                *bool  `yaml:"should_restart_failed"`
 	ShouldReactivateSuspendedWorkflows *bool  `yaml:"should_reactivate_suspended_workflows"`
 	Last                               string `yaml:"last"`
-	SkipArchive                        *bool  `yaml:"skip_archive"`
-	DoMergeOnePrPerDayIfNoActionToday  *bool  `yaml:"do_merge_one_pr_per_day_if_no_action_today"`
+	// Repos limits the section to these "owner/repo" names; empty means every repository of the user and their organizations.
+	Repos                             []string `yaml:"repos"`
+	SkipArchive                       *bool    `yaml:"skip_archive"`
+	DoMergeOnePrPerDayIfNoActionToday *bool    `yaml:"do_merge_one_pr_per_day_if_no_action_today"`
 }
 
 // SearchConfig represents the searches section of the YAML file with default values
@@ -109,7 +116,7 @@ func withTelegram(ctx context.Context, config *Config) context.Context {
 	if config.TelegramToken == "" || config.TelegramChatID == "" {
 		return ctx
 	}
-	bot, err := tgbotapi.NewBotAPI(config.TelegramToken)
+	bot, err := tgbotapi.NewBotAPIWithOptions(config.TelegramToken, tgbotapi.WithHTTPClient(&http.Client{Timeout: 30 * time.Second}))
 	if err != nil {
 		// A Telegram misconfiguration must not abort the GitHub work.
 		log.Printf("telegram: api: %s", redactTelegramError(err, config.TelegramToken))
@@ -124,6 +131,7 @@ func processWorkflows(ctx context.Context, client *github.Client, login string, 
 	ctx = AddBoolArgToContext(ctx, keyShouldRestartFailed, boolValue(workflows.ShouldRestartFailed))
 	ctx = AddBoolArgToContext(ctx, keyShouldReactivateSuspendedWorkflows, boolValue(workflows.ShouldReactivateSuspendedWorkflows))
 	ctx = AddStringArgToContext(ctx, keyLast, workflows.Last)
+	ctx = AddAnyArgToContext(ctx, keyRepos, workflows.Repos)
 	ctx = AddBoolArgToContext(ctx, keySkipArchive, boolValue(workflows.SkipArchive))
 
 	if boolValue(workflows.DoMergeOnePrPerDayIfNoActionToday) {
@@ -134,6 +142,7 @@ func processWorkflows(ctx context.Context, client *github.Client, login string, 
 
 // processConfig runs every active section of the config.
 func processConfig(ctx context.Context, client *github.Client, config *Config) {
+	ctx = AddStringArgToContext(ctx, keyLogin, config.GithubLogin)
 	if config.Workflows.isActive() {
 		processWorkflows(ctx, client, config.GithubLogin, config.Workflows)
 	}
@@ -151,22 +160,78 @@ func processConfig(ctx context.Context, client *github.Client, config *Config) {
 	}
 }
 
-// run validates the config, connects the clients and processes the config.
-func run(ctx context.Context, config *Config) error {
+// minWatchInterval keeps -watch at the shortest interval GitHub asks pollers to respect.
+const minWatchInterval = time.Minute
+
+// validateConfig rejects a config or a watch interval that cannot be processed safely; interval is 0 for a single run.
+func validateConfig(config *Config, interval time.Duration) error {
+	if interval != 0 && interval < minWatchInterval {
+		return fmt.Errorf("-watch %s: the interval must be at least %s", interval, minWatchInterval)
+	}
+	if !config.Workflows.isActive() {
+		return nil
+	}
+	if _, err := parseDaysNumberFlag(config.Workflows.Last); err != nil {
+		return fmt.Errorf("workflows config: %w", err)
+	}
+	for _, fullName := range config.Workflows.Repos {
+		if _, _, ok := splitRepo(fullName); !ok {
+			return fmt.Errorf("workflows config: repository %q must look like owner/repo", fullName)
+		}
+	}
+	if interval != 0 && len(config.Workflows.Repos) == 0 {
+		return errors.New("workflows config: -watch needs a repos list")
+	}
+	return nil
+}
+
+// watch calls pass now and then every interval until ctx is done. Passes never overlap: a slow one delays the next.
+func watch(ctx context.Context, interval time.Duration, pass func()) {
+	ticks := time.Tick(interval)
+	for ctx.Err() == nil {
+		pass()
+		select {
+		case <-ctx.Done():
+		case <-ticks:
+		}
+	}
+}
+
+// process processes the config once, or every interval when interval is not 0, and calls afterPass after each pass.
+func process(ctx context.Context, client *github.Client, config *Config, interval time.Duration, afterPass func()) {
+	pass := func() {
+		// Telegram connects on every pass, so a network that is down at boot does not silence a watcher for good.
+		processConfig(withTelegram(ctx, config), client, config)
+		afterPass()
+	}
+	if interval == 0 {
+		pass()
+		return
+	}
+	if config.Workflows.isActive() && boolValue(config.Workflows.DoMergeOnePrPerDayIfNoActionToday) {
+		// A watcher would merge right after midnight, before the user had a chance to be active, and again while the
+		// activity feed still lags behind the first merge.
+		log.Println("do_merge_one_pr_per_day_if_no_action_today is ignored with -watch: schedule a separate run without it")
+		config.Workflows.DoMergeOnePrPerDayIfNoActionToday = new(false)
+	}
+	watch(ctx, interval, pass)
+}
+
+// run validates the config and processes it once, or every interval when interval is not 0.
+func run(ctx context.Context, config *Config, interval time.Duration) error {
 	if config.GithubLogin == "" || config.GithubToken == "" {
 		log.Println("You must specify a GitHub login and a GitHub token in the config file.")
 		return nil
 	}
-	if config.Workflows.isActive() {
-		if _, err := parseDaysNumberFlag(config.Workflows.Last); err != nil {
-			return fmt.Errorf("workflows config: %w", err)
-		}
+	if err := validateConfig(config, interval); err != nil {
+		return err
 	}
-	client, err := GetClient(config.GithubToken)
+	cache := newETagTransport(http.DefaultTransport)
+	client, err := GetClient(config.GithubToken, cache)
 	if err != nil {
 		return fmt.Errorf("github: %w", err)
 	}
-	processConfig(withTelegram(ctx, config), client, config)
+	process(ctx, client, config, interval, cache.prune)
 	return nil
 }
 
@@ -174,15 +239,18 @@ func main() {
 	verboseValue := flag.Bool("verbose", true, "verbose mode")
 	dryValue := flag.Bool("dry", false, "dry run mode")
 	configFile := flag.String("config", "config.yaml", "path to config file")
+	watchValue := flag.Duration("watch", 0, "keep running and check again at this interval, at least 1m (default: check once and exit)")
 	flag.Parse()
 
 	config, err := ReadConfig(*configFile)
 	if err != nil {
 		log.Fatalf("Error reading config file: %v", err)
 	}
-	ctx := AddBoolArgToContext(context.Background(), keyVerbose, *verboseValue)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	context.AfterFunc(ctx, stop) // a second signal kills the process
+	ctx = AddBoolArgToContext(ctx, keyVerbose, *verboseValue)
 	ctx = AddBoolArgToContext(ctx, keyDry, *dryValue)
-	if err := run(ctx, config); err != nil {
+	if err := run(ctx, config, *watchValue); err != nil {
 		log.Fatalf("Error: %v", err)
 	}
 }

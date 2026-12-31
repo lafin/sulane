@@ -2,8 +2,9 @@
 
 Goal: catch signals from different sources and trigger actions on them.
 
-One-shot Go CLI (single `main` package): each run reads `config.yaml`, polls the sources, acts and exits. There is no
-daemon, webhook listener or stored state. GitHub is the only source today.
+Go CLI (single `main` package): each run reads `config.yaml`, polls the sources, acts and exits. `-watch 1m` repeats
+the same pass in one process, with unchanged responses served from memory (`etag.go`). There is no webhook listener or
+stored state. GitHub is the only source today.
 
 | Signal | Action | Code |
 |---|---|---|
@@ -37,6 +38,8 @@ go run . -dry                           # real config and real API reads, no Git
 ## Rules
 
 - Every write honours `keyDry`.
+- `-watch` repeats every pass, so an action must not repeat on unchanged data: derive "already done" from GitHub, as the
+  run attempt cap and the own review on the head do. An action that cannot do so stays out of `-watch`.
 - Fail closed: when the data behind a decision is missing, truncated or stale, skip the action and log why.
 - Approvals and merges are pinned to the head SHA that was checked. An approval by a trusted reviewer counts only for
   the current head.

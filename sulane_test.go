@@ -13,8 +13,9 @@ import (
 )
 
 // workflowRun builds a workflow run carrying only the fields the filtering reads.
-func workflowRun(name, branch, conclusion string, createdAt time.Time) *github.WorkflowRun {
+func workflowRun(workflowID int64, name, branch, conclusion string, createdAt time.Time) *github.WorkflowRun {
 	return &github.WorkflowRun{
+		WorkflowID: new(workflowID),
 		Name:       new(name),
 		HeadBranch: new(branch),
 		CreatedAt:  &github.Timestamp{Time: createdAt},
@@ -94,8 +95,8 @@ func TestProcessingWorkflowRuns(t *testing.T) {
 			name: "a newer run on a side branch does not hide the main branch run",
 			last: "30d",
 			runs: []*github.WorkflowRun{
-				workflowRun("ci", "feature", "success", hourAgo),
-				workflowRun("ci", "main", "failure", twoHoursAgo),
+				workflowRun(1, "ci", "feature", "success", hourAgo),
+				workflowRun(1, "ci", "main", "failure", twoHoursAgo),
 			},
 			want: []string{"ci@main@failure"},
 		},
@@ -103,8 +104,8 @@ func TestProcessingWorkflowRuns(t *testing.T) {
 			name: "runs older than the window are excluded",
 			last: "30d",
 			runs: []*github.WorkflowRun{
-				workflowRun("ci", "main", "success", hourAgo),
-				workflowRun("release", "main", "success", longAgo),
+				workflowRun(1, "ci", "main", "success", hourAgo),
+				workflowRun(2, "release", "main", "success", longAgo),
 			},
 			want: []string{"ci@main@success"},
 		},
@@ -112,11 +113,20 @@ func TestProcessingWorkflowRuns(t *testing.T) {
 			name: "only the newest main branch run of each workflow survives",
 			last: "30d",
 			runs: []*github.WorkflowRun{
-				workflowRun("ci", "main", "success", hourAgo),
-				workflowRun("build", "master", "success", twoHoursAgo),
-				workflowRun("ci", "main", "failure", threeHoursAgo),
+				workflowRun(1, "ci", "main", "success", hourAgo),
+				workflowRun(3, "build", "master", "success", twoHoursAgo),
+				workflowRun(1, "ci", "main", "failure", threeHoursAgo),
 			},
 			want: []string{"ci@main@success", "build@master@success"},
+		},
+		{
+			name: "runs with their own names still belong to one workflow",
+			last: "30d",
+			runs: []*github.WorkflowRun{
+				workflowRun(4, "deploy b", "main", "success", hourAgo),
+				workflowRun(4, "deploy a", "main", "failure", twoHoursAgo),
+			},
+			want: []string{"deploy b@main@success"},
 		},
 	}
 
@@ -134,7 +144,7 @@ func TestProcessingWorkflowRuns(t *testing.T) {
 }
 
 func TestProcessingWorkflowRunsInvalidWindow(t *testing.T) {
-	runs := []*github.WorkflowRun{workflowRun("ci", "main", "success", time.Now().Add(-1*time.Hour))}
+	runs := []*github.WorkflowRun{workflowRun(1, "ci", "main", "success", time.Now().Add(-1*time.Hour))}
 
 	got, err := ProcessingWorkflowRuns(Task{owner: "lafin", repo: "sulane", last: "2w"}, runs)
 	if err == nil {
