@@ -44,7 +44,9 @@ go run . -dry                           # real config and real API reads, no Git
 - Approvals and merges are pinned to the head SHA that was checked. An approval by a trusted reviewer counts only for
   the current head.
 - The daily merge accepts only PRs in the user's own repositories, opened by a bot or by the user. It writes the only
-  approval the PR has.
+  approval a bot's PR has. GitHub refuses approving your own PR, so that one is merged only when it needs no approval.
+- Skip a write GitHub is known to refuse before sending it. `refusal.go` holds back the rest for an hour; it is a
+  backstop, not a replacement for such a check.
 - One failing repository, search or notification is logged and must not stop the rest.
 - Never log a Telegram error directly: it contains the bot token. Use `redactTelegramError`.
 - `config.yaml` holds real tokens and is gitignored. Never commit it or print its contents.

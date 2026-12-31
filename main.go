@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
@@ -111,18 +112,22 @@ func (w *WorkflowsConfig) isActive() bool {
 	return w != nil && w.Active
 }
 
-// withTelegram adds the Telegram bot and chat to the context when both are configured.
+// withTelegram adds a Telegram bot connector and chat to the context when both are configured.
 func withTelegram(ctx context.Context, config *Config) context.Context {
 	if config.TelegramToken == "" || config.TelegramChatID == "" {
 		return ctx
 	}
-	bot, err := tgbotapi.NewBotAPIWithOptions(config.TelegramToken, tgbotapi.WithHTTPClient(&http.Client{Timeout: 30 * time.Second}))
-	if err != nil {
-		// A Telegram misconfiguration must not abort the GitHub work.
-		log.Printf("telegram: api: %s", redactTelegramError(err, config.TelegramToken))
-		return ctx
-	}
-	ctx = AddAnyArgToContext(ctx, keyBot, bot)
+	// Connecting calls getMe and may block, so it waits for the first message; a pass with nothing to send stays offline.
+	connect := sync.OnceValue(func() *tgbotapi.BotAPI {
+		bot, err := tgbotapi.NewBotAPIWithOptions(config.TelegramToken, tgbotapi.WithHTTPClient(&http.Client{Timeout: 30 * time.Second}))
+		if err != nil {
+			// A Telegram misconfiguration must not abort the GitHub work.
+			log.Printf("telegram: api: %s", redactTelegramError(err, config.TelegramToken))
+			return nil
+		}
+		return bot
+	})
+	ctx = AddAnyArgToContext(ctx, keyBot, connect)
 	return AddStringArgToContext(ctx, keyChatID, config.TelegramChatID)
 }
 
@@ -200,7 +205,7 @@ func watch(ctx context.Context, interval time.Duration, pass func()) {
 // process processes the config once, or every interval when interval is not 0, and calls afterPass after each pass.
 func process(ctx context.Context, client *github.Client, config *Config, interval time.Duration, afterPass func()) {
 	pass := func() {
-		// Telegram connects on every pass, so a network that is down at boot does not silence a watcher for good.
+		// Every pass gets a fresh Telegram connector, so an outage does not silence a watcher for good.
 		processConfig(withTelegram(ctx, config), client, config)
 		afterPass()
 	}
@@ -226,9 +231,12 @@ func run(ctx context.Context, config *Config, interval time.Duration) error {
 	if err := validateConfig(config, interval); err != nil {
 		return err
 	}
-	cache := newETagTransport(http.DefaultTransport)
+	cache := newETagTransport(newRefusalTransport(newTransport()))
 	client, err := GetClient(config.GithubToken, cache)
 	if err != nil {
+		return fmt.Errorf("github: %w", err)
+	}
+	if err := checkLogin(ctx, client, config.GithubLogin); err != nil {
 		return fmt.Errorf("github: %w", err)
 	}
 	process(ctx, client, config, interval, cache.prune)

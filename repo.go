@@ -80,11 +80,35 @@ func fetchPullRequestUntil(ctx context.Context, client *github.Client, owner, re
 	}
 }
 
-// approveAndMerge - approve pull at headSHA and merge it once GitHub reports it as mergeable
-func approveAndMerge(ctx context.Context, client *github.Client, owner, repo string, pull *github.PullRequest, headSHA string) {
-	if err := ApprovePullRequest(ctx, client, owner, repo, pull.GetNumber(), headSHA); err != nil {
-		log.Printf("Not merging %s: cannot approve: %v", pull.GetHTMLURL(), err)
-		return
+// mergeSkipReason - why the daily merge must leave pull alone, "" when it may be merged
+func mergeSkipReason(pull *github.PullRequest, userLogin string) string {
+	author, state := pull.GetUser(), pull.GetMergeableState()
+	own := strings.EqualFold(author.GetLogin(), userLogin)
+	switch {
+	// Only automation accounts (peter-evans/create-pull-request commits as github-actions[bot])
+	// and the operator qualify: this flow writes the only approval the pull request has, so a
+	// third party must never reach the merge.
+	case !own && author.GetType() != "Bot":
+		return fmt.Sprintf("author %q (type %q) is neither an automation account nor %s", author.GetLogin(), author.GetType(), userLogin)
+	// States this flow can never fix; "blocked" is deliberately absent because an approval can clear it.
+	case state == "dirty" || state == "draft" || state == "behind":
+		return fmt.Sprintf("mergeable state is %q", state)
+	case own && !mergeableStateMergeable(pull):
+		return fmt.Sprintf("mergeable state is %q and GitHub does not allow approving your own pull request", state)
+	case pull.GetHead().GetSHA() == "":
+		return "head SHA is unknown"
+	}
+	return ""
+}
+
+// approveAndMerge - approve pull at headSHA, unless userLogin opened it, and merge it once GitHub reports it as mergeable
+func approveAndMerge(ctx context.Context, client *github.Client, owner, repo, userLogin string, pull *github.PullRequest, headSHA string) {
+	// GitHub refuses an approval by the author; mergeSkipReason let the pull request through because it needs none.
+	if !strings.EqualFold(pull.GetUser().GetLogin(), userLogin) {
+		if err := ApprovePullRequest(ctx, client, owner, repo, pull.GetNumber(), headSHA); err != nil {
+			log.Printf("Not merging %s: cannot approve: %v", pull.GetHTMLURL(), err)
+			return
+		}
 	}
 	// Re-read the state until GitHub reports the pull request as mergeable: a branch protected
 	// by a required review reports "blocked" until the approval above lands, and that
@@ -92,8 +116,8 @@ func approveAndMerge(ctx context.Context, client *github.Client, owner, repo str
 	// Failing required status checks keep a pull request "blocked" no matter who approved it,
 	// so the merge below is only reached once GitHub itself considers it mergeable.
 	if _, err := fetchPullRequestUntil(ctx, client, owner, repo, pull.GetNumber(), mergeableStateMergeable); err != nil {
-		// The approval is already written, so stop instead of approving a second pull request.
-		log.Printf("Not merging %s: %v after approving; leaving it for a later run", pull.GetHTMLURL(), err)
+		// The approval may already be written, so stop instead of approving a second pull request.
+		log.Printf("Not merging %s: %v; leaving it for a later run", pull.GetHTMLURL(), err)
 		return
 	}
 	repository, _, err := client.Repositories.Get(ctx, owner, repo)
@@ -120,6 +144,11 @@ func approveAndMerge(ctx context.Context, client *github.Client, owner, repo str
 	}
 }
 
+// isSameLocalDay - report whether created, which GitHub gives in UTC, falls on the day of now in the zone of now
+func isSameLocalDay(created, now time.Time) bool {
+	return created.In(now.Location()).Format(time.DateOnly) == now.Format(time.DateOnly)
+}
+
 // DoMergeOnePrPerDayIfNoActionToday - do merge one PR per day if no action today
 func DoMergeOnePrPerDayIfNoActionToday(ctx context.Context, client *github.Client, userLogin string) {
 	dry := GetBoolArgFromContext(ctx, keyDry)
@@ -134,7 +163,7 @@ func DoMergeOnePrPerDayIfNoActionToday(ctx context.Context, client *github.Clien
 		return
 	}
 	event := funk.Find(events, func(event *github.Event) bool {
-		return event.GetCreatedAt().Format("2006-01-02") == time.Now().Format("2006-01-02")
+		return isSameLocalDay(event.GetCreatedAt().Time, time.Now())
 	})
 	if event != nil {
 		if verbose {
@@ -160,7 +189,7 @@ func DoMergeOnePrPerDayIfNoActionToday(ctx context.Context, client *github.Clien
 			log.Printf("Skipping %s: cannot parse owner and repo from pull request URL %q", issue.GetHTMLURL(), link)
 			continue
 		}
-		if owner != userLogin {
+		if !strings.EqualFold(owner, userLogin) {
 			log.Printf("Skipping %s: owner %s is not %s", issue.GetHTMLURL(), owner, userLogin)
 			continue
 		}
@@ -169,30 +198,16 @@ func DoMergeOnePrPerDayIfNoActionToday(ctx context.Context, client *github.Clien
 			log.Printf("Skipping %s: %v", issue.GetHTMLURL(), err)
 			continue
 		}
-		// Only automation accounts (peter-evans/create-pull-request commits as github-actions[bot])
-		// and the operator may be self-approved: this function writes the only approval the pull
-		// request has, so a third party must never reach the merge below.
-		author := pull.GetUser()
-		if author.GetType() != "Bot" && author.GetLogin() != userLogin {
-			log.Printf("Skipping %s: author %q (type %q) is neither an automation account nor %s", pull.GetHTMLURL(), author.GetLogin(), author.GetType(), userLogin)
-			continue
-		}
-		// States this flow can never fix; "blocked" is deliberately absent because the approval
-		// below can clear it.
-		if state := pull.GetMergeableState(); state == "dirty" || state == "draft" || state == "behind" {
-			log.Printf("Skipping %s: mergeable state is %q", pull.GetHTMLURL(), state)
+		if reason := mergeSkipReason(pull, userLogin); reason != "" {
+			log.Printf("Skipping %s: %s", pull.GetHTMLURL(), reason)
 			continue
 		}
 		headSHA := pull.GetHead().GetSHA()
-		if headSHA == "" {
-			log.Printf("Skipping %s: head SHA is unknown", pull.GetHTMLURL())
-			continue
-		}
 		if dry {
-			log.Printf("Dry run: would approve and merge %s (%s) at %s", pull.GetHTMLURL(), pull.GetTitle(), headSHA)
+			log.Printf("Dry run: would merge %s (%s) at %s", pull.GetHTMLURL(), pull.GetTitle(), headSHA)
 			return
 		}
-		approveAndMerge(ctx, client, owner, repo, pull, headSHA)
+		approveAndMerge(ctx, client, owner, repo, userLogin, pull, headSHA)
 		return
 	}
 }

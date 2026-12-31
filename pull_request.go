@@ -117,14 +117,29 @@ func hasCurrentHeadApprovalBy(reviews []*github.PullRequestReview, login, headSH
 	return strings.ToUpper(last.GetState()) == "APPROVED" && last.GetCommitID() == headSHA
 }
 
-// hasReviewedHead - report whether login already gave a verdict on headSHA. A dismissed approval
-// and requested changes count too: repeating the approval would override a human decision
+// hasReviewedHead - report whether login already gave a verdict on headSHA, or has a pending review of any commit:
+// GitHub allows one pending review per user and refuses the approval until it is submitted or deleted. A dismissed
+// approval and requested changes count too: repeating the approval would override a human decision
 func hasReviewedHead(reviews []*github.PullRequestReview, login, headSHA string) bool {
 	return slices.ContainsFunc(reviews, func(review *github.PullRequestReview) bool {
 		state := strings.ToUpper(review.GetState())
-		return strings.EqualFold(review.GetUser().GetLogin(), login) && review.GetCommitID() == headSHA &&
-			state != "COMMENTED" && state != "PENDING"
+		return strings.EqualFold(review.GetUser().GetLogin(), login) &&
+			(state == "PENDING" || state != "COMMENTED" && review.GetCommitID() == headSHA)
 	})
+}
+
+// searchSkipReason - why a search result is left alone without any request, "" when it must be looked at.
+// GitHub refuses an approval of one's own pull request and records no review, so -watch would send it on every pass
+func searchSkipReason(pr *github.Issue, login, createdBy, reviewedBy string) string {
+	author := pr.GetUser().GetLogin()
+	switch {
+	case login != "" && strings.EqualFold(author, login):
+		return "GitHub does not allow approving your own pull request"
+	// Without a trusted reviewer only the author can qualify.
+	case reviewedBy == "" && author != createdBy:
+		return "no approval criterion met"
+	}
+	return ""
 }
 
 // autoApprovePullRequest - approve one search result when it meets a configured criterion
@@ -165,15 +180,17 @@ func autoApprovePullRequest(ctx context.Context, client *github.Client, pr *gith
 	}
 	reason := ""
 	switch {
+	case pull.GetBase().GetRepo().GetArchived():
+		reason = "the repository is archived"
 	case hasReviewedHead(reviews, GetStringArgFromContext(ctx, keyLogin), headSHA):
-		reason = "already reviewed"
+		reason = "own review of this head, or a pending one, exists"
 	case shouldAutoApproveIfCreatedBy != "" && pr.GetUser().GetLogin() == shouldAutoApproveIfCreatedBy:
 	case !hasCurrentHeadApprovalBy(reviews, shouldAutoApproveIfReviewedBy, headSHA):
 		reason = "no approval criterion met"
 	}
 	if reason != "" {
 		if verbose {
-			log.Printf("skipping %s: %s at head %s", pr.GetHTMLURL(), reason, headSHA)
+			log.Printf("skipping %s (head %s): %s", pr.GetHTMLURL(), headSHA, reason)
 		}
 		return
 	}
@@ -210,7 +227,14 @@ func AutoApprovePullRequests(ctx context.Context, client *github.Client) {
 		return
 	}
 
+	login := GetStringArgFromContext(ctx, keyLogin)
 	for _, pr := range issues {
+		if reason := searchSkipReason(pr, login, shouldAutoApproveIfCreatedBy, shouldAutoApproveIfReviewedBy); reason != "" {
+			if verbose {
+				log.Printf("skipping %s: %s", pr.GetHTMLURL(), reason)
+			}
+			continue
+		}
 		autoApprovePullRequest(ctx, client, pr)
 	}
 }

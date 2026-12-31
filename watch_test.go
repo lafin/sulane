@@ -1,15 +1,65 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"path"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestTelegramConnectsOnlyToSend(t *testing.T) {
+	var calls []string
+	var fail error
+	original := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = original })
+	http.DefaultTransport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		method := path.Base(req.URL.Path)
+		calls = append(calls, method)
+		if fail != nil {
+			return nil, fail
+		}
+		result := `{"message_id":1}`
+		if method == "getMe" {
+			result = `{"id":1,"is_bot":true}`
+		}
+		body := io.NopCloser(strings.NewReader(`{"ok":true,"result":` + result + `}`))
+		return &http.Response{StatusCode: http.StatusOK, Body: body}, nil
+	})
+	config := &Config{TelegramToken: "123456:AAH-secret", TelegramChatID: "42"} //nolint:gosec // fake token
+
+	ctx := withTelegram(context.Background(), config)
+	if len(calls) != 0 {
+		t.Fatalf("calls before any message = %q, want none", calls)
+	}
+	SendTelegramMessage(ctx, "one")
+	SendTelegramMessage(ctx, "two")
+	if want := []string{"getMe", "sendMessage", "sendMessage"}; !slices.Equal(calls, want) {
+		t.Errorf("calls = %q, want %q", calls, want)
+	}
+
+	var logs bytes.Buffer
+	output := log.Writer()
+	t.Cleanup(func() { log.SetOutput(output) })
+	log.SetOutput(&logs)
+	fail = errors.New("network down")
+	SendTelegramMessage(withTelegram(context.Background(), config), "three")
+	if got := logs.String(); !strings.Contains(got, "network down") || strings.Contains(got, config.TelegramToken) {
+		t.Errorf("log = %q, want the failure without the bot token", got)
+	}
+}
 
 func TestETagTransport(t *testing.T) {
 	version, full, requests := "v1", 0, 0
@@ -69,6 +119,52 @@ func TestETagTransport(t *testing.T) {
 	}
 }
 
+func TestRefusalTransport(t *testing.T) {
+	status, limit, reply, sent := http.StatusForbidden, "", `{"message":"no"}`, 0
+	transport := newRefusalTransport(roundTripFunc(func(*http.Request) (*http.Response, error) {
+		sent++
+		header := http.Header{}
+		header.Set("X-Ratelimit-Remaining", limit)
+		return &http.Response{StatusCode: status, Header: header, Body: io.NopCloser(strings.NewReader(reply))}, nil
+	}))
+	send := func(method, body string, wantSent int) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(context.Background(), method, "https://api.github.com/x", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		before := sent
+		resp, err := transport.RoundTrip(req)
+		if err == nil {
+			got, readErr := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if readErr != nil || string(got) != reply {
+				t.Errorf("%s %q: reply = %q, %v, want %q", method, body, got, readErr, reply)
+			}
+		}
+		if sent-before != wantSent || errors.Is(err, errRecentlyRefused) != (wantSent == 0) {
+			t.Errorf("%s %q: sent %d times with error %v, want %d", method, body, sent-before, err, wantSent)
+		}
+	}
+	send(http.MethodPost, "old head", 1)
+	send(http.MethodPost, "old head", 0) // refused a moment ago
+	send(http.MethodPost, "new head", 1)
+	send(http.MethodGet, "", 1)
+	send(http.MethodGet, "", 1) // reads are never held back
+	for key := range transport.refused {
+		transport.refused[key] = time.Now().Add(-refusalPause)
+	}
+	status = http.StatusOK
+	send(http.MethodPost, "old head", 1) // the pause is over
+	send(http.MethodPost, "old head", 1) // accepted, so not remembered
+	status, limit = http.StatusForbidden, "0"
+	send(http.MethodPost, "old head", 1)
+	send(http.MethodPost, "old head", 1) // a rate limit is not a refusal of the write
+	limit, reply = "", `{"message":"You have exceeded a secondary rate limit."}`
+	send(http.MethodPost, "old head", 1)
+	send(http.MethodPost, "old head", 1)
+}
+
 func TestWatchRepeatsUntilCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -90,7 +186,7 @@ func TestProcessLeavesDailyMergeToSingleRuns(t *testing.T) {
 		wantPasses int
 		wantWrites []string
 	}{
-		{interval: 0, wantPasses: 1, wantWrites: []string{approveWrite, mergeWrite}},
+		{interval: 0, wantPasses: 1, wantWrites: []string{mergeWrite}},
 		{interval: time.Millisecond, wantPasses: 2},
 	} {
 		t.Run(tt.interval.String(), func(t *testing.T) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +22,8 @@ const (
 	maxConcurrentRepos = 8
 	// maxRunAttempts is the attempt after which a failed run is left alone, so a broken workflow is not restarted forever.
 	maxRunAttempts = 3
+	// maxRunAge is how long after its creation GitHub still accepts a re-run of a run.
+	maxRunAge = 30 * 24 * time.Hour
 )
 
 // Task - struct of a task
@@ -72,25 +75,84 @@ func getWorkflowRuns(ctx context.Context, client *github.Client, task Task) ([]*
 	}
 	created := ">=" + time.Now().AddDate(0, 0, -daysNumber).Format("2006-01-02")
 	var runs []*github.WorkflowRun
+	var truncatedAt time.Time
 	for _, event := range []string{"push", "schedule", "workflow_dispatch"} {
-		opt := &github.ListWorkflowRunsOptions{
-			Event:       event,
-			Created:     created,
-			ListOptions: github.ListOptions{PerPage: listPerPage},
+		eventRuns, eventTruncatedAt, err := listEventRuns(ctx, client, task, event, created)
+		if err != nil {
+			return nil, err
 		}
-		for range maxWorkflowRunPages {
-			workflowRuns, resp, err := client.Actions.ListRepositoryWorkflowRuns(ctx, task.owner, task.repo, opt)
-			if err != nil {
-				return nil, fmt.Errorf("list workflow runs: %w", err)
-			}
-			runs = append(runs, workflowRuns.WorkflowRuns...)
-			if resp.NextPage == 0 {
-				break
-			}
-			opt.Page = resp.NextPage
+		runs = append(runs, eventRuns...)
+		if eventTruncatedAt.After(truncatedAt) {
+			truncatedAt = eventTruncatedAt
 		}
 	}
-	return runs, nil
+	if truncatedAt.IsZero() {
+		return runs, nil
+	}
+	// A newer run of the same workflow may be missing, so an older run must not pass for the latest one.
+	log.Printf("%s/%s - too many workflow runs: ignoring those created up to %s", task.owner, task.repo, truncatedAt.Format(time.RFC3339))
+	return slices.DeleteFunc(runs, func(run *github.WorkflowRun) bool {
+		return !run.GetCreatedAt().After(truncatedAt)
+	}), nil
+}
+
+// listEventRuns returns up to maxWorkflowRunPages pages of runs, newest first. When there are more, truncatedAt is the
+// creation time up to which runs may be missing; otherwise it is zero.
+func listEventRuns(ctx context.Context, client *github.Client, task Task, event, created string) (runs []*github.WorkflowRun, truncatedAt time.Time, err error) {
+	opt := &github.ListWorkflowRunsOptions{
+		Event:       event,
+		Created:     created,
+		ListOptions: github.ListOptions{PerPage: listPerPage},
+		// Never read, and can be more than half of a page.
+		ExcludePullRequests: true,
+	}
+	oldest := time.Now()
+	for range maxWorkflowRunPages {
+		page, resp, err := client.Actions.ListRepositoryWorkflowRuns(ctx, task.owner, task.repo, opt)
+		if err != nil {
+			return nil, time.Time{}, fmt.Errorf("list workflow runs: %w", err)
+		}
+		runs = append(runs, page.WorkflowRuns...)
+		if resp.NextPage == 0 {
+			return runs, time.Time{}, nil
+		}
+		if len(runs) > 0 {
+			oldest = runs[len(runs)-1].GetCreatedAt().Time
+		}
+		opt.Page = resp.NextPage
+	}
+	return runs, oldest, nil
+}
+
+// restartRefusal returns why a failed run must not be restarted, "" when it may. GitHub refuses some re-runs without
+// raising the run attempt, so sending them would repeat on every -watch pass.
+func restartRefusal(ctx context.Context, client *github.Client, task Task, run *github.WorkflowRun) (string, error) {
+	if attempt := run.GetRunAttempt(); attempt < 1 || attempt >= maxRunAttempts {
+		return fmt.Sprintf("attempt %d of %d", attempt, maxRunAttempts), nil
+	}
+	if time.Since(run.GetCreatedAt().Time) > maxRunAge {
+		return "created more than 30 days ago", nil
+	}
+	workflow, _, err := client.Actions.GetWorkflowByID(ctx, task.owner, task.repo, run.GetWorkflowID())
+	if err != nil {
+		return "", fmt.Errorf("get workflow: %w", err)
+	}
+	state := workflow.GetState()
+	// A real run would have reactivated the workflow before getting here.
+	reactivated := task.dry && task.shouldReactivateSuspendedWorkflows && state == "disabled_inactivity"
+	if state != "active" && !reactivated {
+		return fmt.Sprintf("workflow state %q", state), nil
+	}
+	// GitHub refuses to re-run a run without jobs, as left by an invalid workflow file.
+	jobs, _, err := client.Actions.ListWorkflowJobs(ctx, task.owner, task.repo, run.GetID(),
+		&github.ListWorkflowJobsOptions{ListOptions: github.ListOptions{PerPage: 1}})
+	if err != nil {
+		return "", fmt.Errorf("list workflow jobs: %w", err)
+	}
+	if jobs.GetTotalCount() == 0 {
+		return "run has no jobs", nil
+	}
+	return "", nil
 }
 
 func restartFailedRuns(ctx context.Context, client *github.Client, task Task, runs []*github.WorkflowRun) {
@@ -98,10 +160,14 @@ func restartFailedRuns(ctx context.Context, client *github.Client, task Task, ru
 		if run.GetConclusion() != "failure" {
 			continue
 		}
-		attempt := run.GetRunAttempt()
-		if attempt < 1 || attempt >= maxRunAttempts {
+		reason, err := restartRefusal(ctx, client, task, run)
+		if err != nil {
+			log.Printf("%s/%s - not restarting run %q (%d): %v", task.owner, task.repo, run.GetName(), run.GetID(), err)
+			continue
+		}
+		if reason != "" {
 			if task.verbose {
-				log.Printf("%s/%s - not restarting run %q (%d): attempt %d of %d", task.owner, task.repo, run.GetName(), run.GetID(), attempt, maxRunAttempts)
+				log.Printf("%s/%s - not restarting run %q (%d): %s", task.owner, task.repo, run.GetName(), run.GetID(), reason)
 			}
 			continue
 		}
@@ -113,7 +179,7 @@ func restartFailedRuns(ctx context.Context, client *github.Client, task Task, ru
 			log.Printf("%s/%s: %v", task.owner, task.repo, err)
 			continue
 		}
-		log.Printf("%s/%s - run %q (%d) was restarted after attempt %d", task.owner, task.repo, run.GetName(), run.GetID(), attempt)
+		log.Printf("%s/%s - run %q (%d) was restarted after attempt %d", task.owner, task.repo, run.GetName(), run.GetID(), run.GetRunAttempt())
 	}
 }
 
@@ -126,6 +192,10 @@ func worker(ctx context.Context, client *github.Client, task Task, wg *sync.Wait
 		if err := reactivateSuspendedWorkflows(ctx, client, task); err != nil {
 			log.Printf("%s/%s: reactivating workflows: %v", task.owner, task.repo, err)
 		}
+	}
+	// Without a report or a restart nothing would use the runs.
+	if !task.verbose && !task.shouldRestartFailed {
+		return
 	}
 	runs, err := getWorkflowRuns(ctx, client, task)
 	if err != nil {
@@ -207,21 +277,29 @@ func splitRepo(fullName string) (owner, repo string, ok bool) {
 
 // listConfiguredRepositories fetches the repositories named in the config; one that fails is logged and left out.
 func listConfiguredRepositories(ctx context.Context, client *github.Client, fullNames []string) []*github.Repository {
-	repos := make([]*github.Repository, 0, len(fullNames))
-	for _, fullName := range fullNames {
+	// Results are written by index to keep the config order; a failed entry stays nil.
+	repos := make([]*github.Repository, len(fullNames))
+	var wg sync.WaitGroup
+	semaphore := make(chan struct{}, maxConcurrentRepos)
+	for i, fullName := range fullNames {
 		owner, name, ok := splitRepo(fullName)
 		if !ok {
 			log.Printf("skipping repository %q: want owner/repo", fullName)
 			continue
 		}
-		repo, _, err := client.Repositories.Get(ctx, owner, name)
-		if err != nil {
-			log.Printf("%s: %v", fullName, err)
-			continue
-		}
-		repos = append(repos, repo)
+		semaphore <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-semaphore }()
+			repo, _, err := client.Repositories.Get(ctx, owner, name)
+			if err != nil {
+				log.Printf("%s: %v", fullName, err)
+				return
+			}
+			repos[i] = repo
+		})
 	}
-	return repos
+	wg.Wait()
+	return slices.DeleteFunc(repos, func(repo *github.Repository) bool { return repo == nil })
 }
 
 func addTasksForLogin(ctx context.Context, client *github.Client, tasks *[]Task, userLogin, org string) error {
@@ -241,6 +319,17 @@ func addTasksForLogin(ctx context.Context, client *github.Client, tasks *[]Task,
 	return nil
 }
 
+// writeRefusal returns why GitHub refuses workflow enables and re-runs in repo, "" when it accepts them.
+func writeRefusal(repo *github.Repository) string {
+	switch {
+	case repo.GetArchived():
+		return "the repository is archived"
+	case !repo.GetPermissions().GetPush():
+		return "no write access to the repository"
+	}
+	return ""
+}
+
 // appendTasks adds a task for every repository, leaving out archived ones when configured.
 func appendTasks(ctx context.Context, tasks *[]Task, repos []*github.Repository, fallbackOwner string) {
 	if GetBoolArgFromContext(ctx, keySkipArchive) {
@@ -258,7 +347,7 @@ func appendTasks(ctx context.Context, tasks *[]Task, repos []*github.Repository,
 		if owner == "" {
 			owner = fallbackOwner
 		}
-		*tasks = append(*tasks, Task{
+		task := Task{
 			owner:                              owner,
 			repo:                               repo.GetName(),
 			dry:                                dry,
@@ -266,7 +355,14 @@ func appendTasks(ctx context.Context, tasks *[]Task, repos []*github.Repository,
 			shouldReactivateSuspendedWorkflows: shouldReactivateSuspendedWorkflows,
 			verbose:                            verbose,
 			last:                               last,
-		})
+		}
+		if reason := writeRefusal(repo); reason != "" && (shouldRestartFailed || shouldReactivateSuspendedWorkflows) {
+			if verbose {
+				log.Printf("%s/%s - not restarting or reactivating: %s", task.owner, task.repo, reason)
+			}
+			task.shouldRestartFailed, task.shouldReactivateSuspendedWorkflows = false, false
+		}
+		*tasks = append(*tasks, task)
 	}
 }
 
@@ -295,6 +391,11 @@ func listTasks(ctx context.Context, client *github.Client, userLogin string) []T
 
 // GetWorkflowsStatus - get workflows status
 func GetWorkflowsStatus(ctx context.Context, client *github.Client, userLogin string) {
+	// Without a report, a restart or a reactivation no worker would do anything.
+	if !GetBoolArgFromContext(ctx, keyVerbose) && !GetBoolArgFromContext(ctx, keyShouldRestartFailed) &&
+		!GetBoolArgFromContext(ctx, keyShouldReactivateSuspendedWorkflows) {
+		return
+	}
 	tasks := listTasks(ctx, client, userLogin)
 	var wg sync.WaitGroup
 	semaphore := make(chan struct{}, maxConcurrentRepos)

@@ -20,9 +20,11 @@ Usage of sulane:
     	keep running and check again at this interval, at least 1m (default: check once and exit)
 ```
 
-Use `-dry` to log what would be restarted, reactivated, approved or merged without doing it.
+Use `-dry` to log what would be restarted, reactivated, approved or merged without doing it. A run is restarted only while its workflow is active and at most 30 days after it was created; a run without jobs, as left by an invalid workflow file, is not restarted. Runs are restarted and workflows reactivated only in repositories that are not archived and that the token's user can write to. A search skips your own pull requests, which GitHub does not let you approve. The daily merge merges your own pull request without an approval, and skips it when its branch requires one.
 
-A failed run is restarted up to its third attempt and then left alone. A pull request is approved at most once per head commit, also when that approval was dismissed.
+A failed run is restarted up to its third attempt and then left alone. A pull request is approved at most once per head commit, also when that approval was dismissed. An unsubmitted review of yours also blocks the approval. With `-watch`, a write GitHub refused is tried again after an hour.
+
+In a repository with more than 500 recent runs of one kind (push, schedule or manual), runs older than the oldest one read are neither reported nor restarted.
 
 ### Run continuously
 
@@ -51,7 +53,10 @@ $ journalctl -fu sulane@work
 
 ### Config file
 
-`github_login` and `github_token` are required. The `workflows` section and each search run only with `active: true`. Telegram is optional: when both values are set, a message is sent for every pull request approved by a search.
+`github_login` and `github_token` are required, and the token must belong to that login. The `workflows` section and each search run only with `active: true`. Telegram is optional: when both values are set, a message is sent for every pull request approved by a search.
+
+- A classic token needs the `repo` scope, `read:org` to list your organizations, and `workflow` to merge pull requests that change workflow files.
+- A fine-grained token needs read and write access to Actions (restart, reactivate) and Pull requests (approve). For the daily merge it also needs write access to Contents, and to Workflows when a pull request changes workflow files, and read access to your Events: without that, activity in private repositories is not seen. It cannot list organizations, so name their repositories in `repos`.
 
 ```yaml
 github_login: "your-github-login"

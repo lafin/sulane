@@ -25,14 +25,19 @@ func redactTelegramError(err error, token string) string {
 // SendTelegramMessage - send telegram message; a no-op when no bot is configured.
 // Telegram problems are reported but never abort the caller.
 func SendTelegramMessage(ctx context.Context, message string) {
-	bot, ok := GetAnyArgFromContext(ctx, keyBot).(*tgbotapi.BotAPI)
-	if !ok || bot == nil {
+	connect, ok := GetAnyArgFromContext(ctx, keyBot).(func() *tgbotapi.BotAPI)
+	if !ok {
 		return
 	}
+	// Parsed first, so a bad chat ID costs no request.
 	chatID, err := strconv.ParseInt(GetStringArgFromContext(ctx, keyChatID), 10, 64)
 	if err != nil {
 		log.Printf("telegram: invalid chat id: %v", err)
 		return
+	}
+	bot := connect()
+	if bot == nil {
+		return // The connector has already logged why.
 	}
 	if _, err := bot.Send(tgbotapi.NewMessage(chatID, message)); err != nil {
 		log.Printf("telegram: send message: %s", redactTelegramError(err, bot.Token))
